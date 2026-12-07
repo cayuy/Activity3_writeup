@@ -1,0 +1,114 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Activity 3 Write-up</title><style>
+@page { size: Letter; margin: 0.4in 0.45in; }
+body { font-family: Calibri, Arial, sans-serif; font-size: 8.6pt; color:#111; margin:0; }
+h1 { font-size: 12.5pt; margin:0; } h2 { font-size: 10pt; margin: 6px 0 3px; color:#1f3864; }
+.sub { font-size: 10pt; margin: 1px 0 4px; }
+.meta { display:flex; gap:22px; font-size:9pt; margin-bottom:2px; }
+.meta span { display:inline-block; border-bottom:1px solid #000; min-width:150px; }
+table { border-collapse: collapse; width:100%; }
+th, td { border:1px solid #777; padding:2px 4px; vertical-align:top; line-height:1.22; }
+th { background:#d9e2f3; text-align:left; }
+td.n, td.l { text-align:center; white-space:nowrap; }
+code { font-family: Consolas, monospace; font-size: 7.8pt; }
+.code { display:flex; gap:6px; }
+pre { flex:1; margin:0; font-family: Consolas, monospace; font-size: 6.5pt; line-height:1.22; background:#f6f6f6; border:1px solid #bbb; padding:3px 4px; white-space:pre-wrap; word-break:break-all; }
+.ln { color:#999; }
+ul { margin:2px 0 0 16px; padding:0; } li { margin:0; line-height:1.25; }
+</style></head><body>
+<h1>WST2 &ndash; ACTIVITY 3 &ndash; ACCESS CONTROL BUG HUNT</h1>
+<div class="sub">Write-up: Securing <code>delete_post.php</code></div>
+<div class="meta">Name(s): <span>&nbsp;</span> Section: <span>&nbsp;</span> Date: December 1, 2026</div>
+<h2>Part A &ndash; Security problems found (lines refer to the original file)</h2>
+<table><tr><th>#</th><th style="width:20%">Problem name</th><th>Line(s)</th><th style="width:35%">Risk &ndash; what could an attacker do?</th><th>Fix</th></tr>
+<tr><td class="n">1</td><td><b>Broken authentication<br>(no login check)</b></td><td class="l">17</td><td><code>session_start()</code> runs but nobody is checked. An anonymous visitor can open <code>delete_post.php?id=3</code> and delete any post.</td><td>Call <code>require_login()</code> first; it redirects guests to <code>login.php</code>.</td></tr>
+<tr><td class="n">2</td><td><b>Broken access control / IDOR<br>(no ownership check)</b></td><td class="l">18&ndash;20</td><td>Any logged-in student can change the id in the URL and delete <b>other users'</b> posts.</td><td><code>SELECT user_id</code> first; if not the owner and not admin &rarr; 403. The DELETE also uses <code>AND user_id = ?</code>.</td></tr>
+<tr><td class="n">3</td><td><b>SQL injection</b></td><td class="l">18&ndash;20</td><td><code>$_GET['id']</code> is pasted into SQL. <code>?id=1 OR 1=1</code> deletes <b>every</b> post in the table.</td><td>Validate with <code>FILTER_VALIDATE_INT</code> (&ge;1, else 400) and use prepared statements with <code>bind_param('i', ...)</code>.</td></tr>
+<tr><td class="n">4</td><td><b>State change via GET + no CSRF token</b></td><td class="l">18</td><td>A link or <code>&lt;img src="delete_post.php?id=5"&gt;</code> on another site deletes a post when a logged-in victim loads it; prefetchers/crawlers can also trigger it.</td><td>Accept POST only (else 405) and check the session CSRF token with <code>is_valid_csrf_token()</code>; posts.php sends it in a hidden field.</td></tr>
+<tr><td class="n">5</td><td><b>No accounting / audit logging</b></td><td class="l">19&ndash;21</td><td>Deletes leave no trace &mdash; no way to know who deleted what, from which IP, or to spot abuse.</td><td>Insert into <code>audit_logs</code> (user, action, details, IP) for every delete <b>and</b> every denied attempt.</td></tr>
+<tr><td class="n">6</td><td><b>Missing <code>exit</code> after redirect; no error handling</b></td><td class="l">21</td><td>Code keeps running after <code>header()</code>; a missing/invalid id or post gives no proper response.</td><td><code>exit</code> after every redirect; return 400/403/404-style responses with <code>flash()</code> messages.</td></tr></table>
+<h2>Part B &ndash; My secure delete_post.php</h2>
+<div class="code"><pre><span class="ln"> 1</span> &lt;?php // delete_post.php – SECURE version (Activity 3)
+<span class="ln"> 2</span> // Original kept in delete_post_ORIGINAL.txt for the write-up.
+<span class="ln"> 3</span> declare(strict_types=1);
+<span class="ln"> 4</span> require __DIR__ . &#x27;/auth.php&#x27;; // db.php, helpers, hardened session
+<span class="ln"> 5</span> require_login();               // FIX 1: must be logged in
+<span class="ln"> 6</span> 
+<span class="ln"> 7</span> // FIX 5: accounting – write every action to audit_logs
+<span class="ln"> 8</span> function audit(?int $userId, string $action, string $details): void
+<span class="ln"> 9</span> {
+<span class="ln">10</span>     global $conn;
+<span class="ln">11</span>     $ip   = $_SERVER[&#x27;REMOTE_ADDR&#x27;] ?? &#x27;unknown&#x27;;
+<span class="ln">12</span>     $stmt = $conn-&gt;prepare(&#x27;INSERT INTO audit_logs
+<span class="ln">13</span>         (user_id, action, details, ip_address) VALUES (?, ?, ?, ?)&#x27;);
+<span class="ln">14</span>     $stmt-&gt;bind_param(&#x27;isss&#x27;, $userId, $action, $details, $ip);
+<span class="ln">15</span>     $stmt-&gt;execute();
+<span class="ln">16</span> }
+<span class="ln">17</span> 
+<span class="ln">18</span> $uid  = (int) $_SESSION[&#x27;user_id&#x27;];
+<span class="ln">19</span> $role = $_SESSION[&#x27;role&#x27;] ?? &#x27;&#x27;;
+<span class="ln">20</span> 
+<span class="ln">21</span> // FIX 4: state-changing action must be POST ...
+<span class="ln">22</span> if ($_SERVER[&#x27;REQUEST_METHOD&#x27;] !== &#x27;POST&#x27;) {
+<span class="ln">23</span>     http_response_code(405);
+<span class="ln">24</span>     header(&#x27;Allow: POST&#x27;);
+<span class="ln">25</span>     exit(&#x27;Method Not Allowed&#x27;);
+<span class="ln">26</span> }
+<span class="ln">27</span> // ... and carry a valid CSRF token
+<span class="ln">28</span> if (!is_valid_csrf_token($_POST[&#x27;csrf_token&#x27;] ?? null)) {
+<span class="ln">29</span>     audit($uid, &#x27;delete_post_denied&#x27;, &#x27;Invalid CSRF token&#x27;);
+<span class="ln">30</span>     http_response_code(403);
+<span class="ln">31</span>     exit(&#x27;Invalid request.&#x27;);
+<span class="ln">32</span> }
+<span class="ln">33</span> 
+<span class="ln">34</span> // FIX 3: id must be a positive integer (no SQL injection)
+<span class="ln">35</span> $postId = filter_var($_POST[&#x27;id&#x27;] ?? null, FILTER_VALIDATE_INT,
+<span class="ln">36</span>                      [&#x27;options&#x27; =&gt; [&#x27;min_range&#x27; =&gt; 1]]);
+<span class="ln">37</span> if ($postId === false) {
+<span class="ln">38</span>     http_response_code(400);
+<span class="ln">39</span>     exit(&#x27;Invalid post id.&#x27;);
+<span class="ln">40</span> }</pre><pre><span class="ln">41</span> 
+<span class="ln">42</span> // FIX 2: find the owner with a prepared statement
+<span class="ln">43</span> $stmt = $conn-&gt;prepare(&#x27;SELECT user_id FROM posts WHERE id = ?&#x27;);
+<span class="ln">44</span> $stmt-&gt;bind_param(&#x27;i&#x27;, $postId);
+<span class="ln">45</span> $stmt-&gt;execute();
+<span class="ln">46</span> $post = $stmt-&gt;get_result()-&gt;fetch_assoc();
+<span class="ln">47</span> 
+<span class="ln">48</span> if (!$post) {
+<span class="ln">49</span>     flash(&#x27;Post not found.&#x27;);
+<span class="ln">50</span>     header(&#x27;Location: posts.php&#x27;);
+<span class="ln">51</span>     exit;
+<span class="ln">52</span> }
+<span class="ln">53</span> // only the owner (or an admin) may delete
+<span class="ln">54</span> if ((int) $post[&#x27;user_id&#x27;] !== $uid &amp;&amp; $role !== &#x27;admin&#x27;) {
+<span class="ln">55</span>     audit($uid, &#x27;delete_post_denied&#x27;,
+<span class="ln">56</span>         &quot;Tried to delete post #$postId of user #{$post[&#x27;user_id&#x27;]}&quot;);
+<span class="ln">57</span>     http_response_code(403);
+<span class="ln">58</span>     require __DIR__ . &#x27;/403.php&#x27;;
+<span class="ln">59</span>     exit;
+<span class="ln">60</span> }
+<span class="ln">61</span> 
+<span class="ln">62</span> // prepared DELETE; non-admins re-checked by user_id in WHERE
+<span class="ln">63</span> if ($role === &#x27;admin&#x27;) {
+<span class="ln">64</span>     $stmt = $conn-&gt;prepare(&#x27;DELETE FROM posts WHERE id = ?&#x27;);
+<span class="ln">65</span>     $stmt-&gt;bind_param(&#x27;i&#x27;, $postId);
+<span class="ln">66</span> } else {
+<span class="ln">67</span>     $stmt = $conn-&gt;prepare(
+<span class="ln">68</span>         &#x27;DELETE FROM posts WHERE id = ? AND user_id = ?&#x27;);
+<span class="ln">69</span>     $stmt-&gt;bind_param(&#x27;ii&#x27;, $postId, $uid);
+<span class="ln">70</span> }
+<span class="ln">71</span> $stmt-&gt;execute();
+<span class="ln">72</span> 
+<span class="ln">73</span> if ($stmt-&gt;affected_rows === 1) {
+<span class="ln">74</span>     audit($uid, &#x27;delete_post&#x27;, &quot;Deleted post #$postId&quot;); // FIX 5
+<span class="ln">75</span>     flash(&#x27;Post deleted.&#x27;);
+<span class="ln">76</span> }
+<span class="ln">77</span> header(&#x27;Location: posts.php&#x27;);
+<span class="ln">78</span> exit; // FIX 6: always stop after a redirect</pre></div>
+<h2>Part C &ndash; Evidence (tested on local XAMPP sandbox; DB reset with 03_posts_table.sql after each test)</h2>
+<ul>
+<li><b>Original file:</b> not logged in, <code>GET delete_post.php?id=1 OR 1=1</code> &rarr; redirected to posts.php and <b>all 4 posts were deleted</b> (proves bugs 1, 3, 4).</li>
+<li><b>Secure file, not logged in:</b> request redirected to <code>login.php</code>; no posts deleted.</li>
+<li><b>Secure file, logged in as student <i>aguhob</i> (owns posts #1, #2):</b> GET <code>?id=3</code> &rarr; <b>405</b>; POST without CSRF token &rarr; <b>403</b>; POST <code>id=1 OR 1=1</code> &rarr; <b>400</b>; POST <code>id=3</code> (regie's post) &rarr; <b>403</b>, post kept; POST <code>id=1</code> (own post) &rarr; deleted, redirect to posts.php.</li>
+<li><b>audit_logs</b> afterwards: <code>delete_post_denied &ndash; Invalid CSRF token</code>, <code>delete_post_denied &ndash; Tried to delete post #3 of user #40</code>, <code>delete_post &ndash; Deleted post #1</code>, all with IP <code>::1</code>.</li>
+</ul>
+</body></html>
